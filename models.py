@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 
-import json
 import logging
+import math
 import os
 import time
 import requests
 import uuid
 
-from dataclasses import dataclass, field, fields
-from typing import Optional
+from dataclasses import dataclass, field
 
 log = logging.getLogger("cc_auto.models")
 
@@ -19,6 +18,12 @@ log = logging.getLogger("cc_auto.models")
 #   CONFIGURATION
 #--------------------------------------------------
 class PIDConfig:
+    _FLOAT_FIELDS = {"target_temp", "deadband", "deadband_offset", "kp", "ki", "kd"}
+    _INT_FIELDS = {
+        "min_duty", "target_duty", "max_duty",
+        "critical_temp", "safety_margin", "d_filter_n",
+    }
+
     def __init__(
         self,
         target_temp: float = 70.0,
@@ -34,20 +39,89 @@ class PIDConfig:
         kd: float = 3,
         d_filter_n: int = 3
     ):
-        self.target_temp = float(target_temp)
-        self.deadband = float(deadband)
-        self.deadband_offset = float(deadband_offset)
-        self.deadband_high = self.target_temp + (self.deadband + self.deadband_offset)
-        self.deadband_low = self.target_temp - (self.deadband - self.deadband_offset)
-        self.min_duty = int(float((min_duty)))
-        self.target_duty = int(float((target_duty)))
-        self.max_duty = int(float((max_duty)))
-        self.critical_temp = int(float((critical_temp)))
-        self.safety_margin = int(float((safety_margin)))
-        self.kp = float(kp)
-        self.ki = float(ki)
-        self.kd = float(kd)
-        self.d_filter_n = int(d_filter_n)
+        self.update({
+            "target_temp": target_temp,
+            "deadband": deadband,
+            "deadband_offset": deadband_offset,
+            "min_duty": min_duty,
+            "target_duty": target_duty,
+            "max_duty": max_duty,
+            "critical_temp": critical_temp,
+            "safety_margin": safety_margin,
+            "kp": kp,
+            "ki": ki,
+            "kd": kd,
+            "d_filter_n": d_filter_n,
+        })
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"PIDConfig.{name} is read-only; use update()")
+
+    def update(self, values: dict) -> None:
+        unknown = values.keys() - self._FLOAT_FIELDS - self._INT_FIELDS
+        if unknown:
+            raise ValueError(f"Unknown PID configuration field(s): {', '.join(sorted(unknown))}")
+
+        candidate = {
+            key: getattr(self, key)
+            for key in self._FLOAT_FIELDS | self._INT_FIELDS
+            if hasattr(self, key)
+        }
+        candidate.update(values)
+
+        normalized = {}
+        for key in self._FLOAT_FIELDS | self._INT_FIELDS:
+            value = candidate[key]
+            if isinstance(value, bool):
+                raise ValueError(f"{key} must be a number, not a boolean")
+            try:
+                number = float(value)
+            except (OverflowError, TypeError, ValueError) as error:
+                raise ValueError(f"{key} must be a finite number") from error
+            if not math.isfinite(number):
+                raise ValueError(f"{key} must be a finite number")
+
+            if key in self._INT_FIELDS:
+                if not number.is_integer():
+                    raise ValueError(f"{key} must be an integer")
+                normalized[key] = int(number)
+            else:
+                normalized[key] = number
+
+        for key in ("min_duty", "target_duty", "max_duty"):
+            if not 0 <= normalized[key] <= 100:
+                raise ValueError(f"{key} must be between 0 and 100")
+        if not normalized["min_duty"] <= normalized["target_duty"] <= normalized["max_duty"]:
+            raise ValueError("Duty values must satisfy min_duty <= target_duty <= max_duty")
+        if normalized["deadband"] < 0:
+            raise ValueError("deadband must be non-negative")
+        if abs(normalized["deadband_offset"]) > normalized["deadband"]:
+            raise ValueError("deadband_offset must be within +/- deadband")
+        for key in ("kp", "ki", "kd"):
+            if normalized[key] < 0:
+                raise ValueError(f"{key} must be non-negative")
+        if normalized["safety_margin"] < 0:
+            raise ValueError("safety_margin must be non-negative")
+        if normalized["d_filter_n"] < 1:
+            raise ValueError("d_filter_n must be at least 1")
+
+        deadband_high = (
+            normalized["target_temp"]
+            + normalized["deadband"]
+            + normalized["deadband_offset"]
+        )
+        deadband_low = (
+            normalized["target_temp"]
+            - normalized["deadband"]
+            + normalized["deadband_offset"]
+        )
+        if not math.isfinite(deadband_high) or not math.isfinite(deadband_low):
+            raise ValueError("Deadband boundaries must be finite")
+        normalized["deadband_high"] = deadband_high
+        normalized["deadband_low"] = deadband_low
+
+        for key, value in normalized.items():
+            object.__setattr__(self, key, value)
 
 #--------------------------------------------------
 #   PROPORTIONAL-INTEGRAL CALCULATIONS
@@ -114,53 +188,6 @@ class PIDController:
             log.info(f"Safety override released: temp={current_temp}°C")
             self.safety_enabled = False
         return self.safety_enabled
-
-
-#***************CONFIGURATION WATERCH**************
-#--------------------------------------------------
-#--------------------------------------------------
-#   CONFIGURATION & LOGIC
-#--------------------------------------------------
-class ConfigurationWatcher:
-    def __init__(self, file_path: str):
-        self.file_path = file_path
-        self.last_mtime = 0.0
-
-    def check_and_reload(self, controller: PIDController):
-        log.debug(f"Watching {self.file_path} (exists={os.path.exists(self.file_path)})")
-        if not os.path.exists(self.file_path):
-            return
-
-        pi_config = controller.config
-
-        try:
-            current_mtime = os.path.getmtime(self.file_path)
-            if current_mtime <= self.last_mtime:
-                return
-
-            with open(self.file_path, 'r') as file:
-                data = json.load(file)
-
-            old_ki = pi_config.ki
-
-            for key, value in data.items():
-                setattr(pi_config, key, value)
-            pi_config.__post_init__()
-
-            if controller is not None and pi_config.ki != old_ki:
-                if old_ki != 0 and pi_config.ki != 0:
-                    controller.integral *= (old_ki / pi_config.ki)
-                    log.info(f"ki changed {old_ki} -> {pi_config.ki}; rescaled integral to preserve i_term continuity")
-                else:
-                    controller.integral = 0.0
-                    log.info(f"ki changed {old_ki} -> {pi_config.ki}; reset integral (no valid rescale ratio)")
-
-            self.last_mtime = current_mtime
-
-            log.info(f"Runtime configuration reloaded. File path: {self.file_path}. New settings: target_temp={pi_config.target_temp}, deadband={pi_config.deadband}, deadband_offset={pi_config.deadband_offset}, min_duty={pi_config.min_duty}, target_duty={pi_config.target_duty}, max_duty={pi_config.max_duty}, kp={pi_config.kp}, ki={pi_config.ki}, kd={pi_config.kd}")
-
-        except (json.JSONDecodeError, KeyError, ValueError) as e:
-            log.error(f"Failed to parse config update. Keeping previous settings. ERROR: {e}")
 
 
 #******************COOLERCONTROL*******************
@@ -257,7 +284,6 @@ class PIDSupervisoryController:
     name: str
     temp_source: TempSource
     controller: PIDController
-    '''watcher: ConfigurationWatcher'''
     profile_uid: str
     last_duty: int = None
     uid: str = field(default_factory=lambda: str(uuid.uuid4()))

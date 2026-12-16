@@ -43,9 +43,18 @@ Open the plugin page in the CoolerControl UI, add a control, pick a temperature 
 | `min_duty` / `max_duty` | Output clamp (%) |
 | `target_duty` | Baseline duty added to the PID output |
 | `kp` / `ki` / `kd` | Proportional, integral, derivative gains |
+| `d_filter_n` | Positive integer smoothing factor for the derivative |
 
 A hard safety override forces 100% duty at `critical_temp` (default 87 °C) until the
 temperature drops `safety_margin` (default 5 °C) below it.
+
+PID values are validated before they are saved and again when the plugin loads its
+configuration. Invalid edits revert to the last valid value; invalid configurations
+cannot be saved. Duty values must be integers from 0 to 100 with
+`min_duty <= target_duty <= max_duty`. Gains and `deadband` must be non-negative,
+`deadband_offset` must be within the deadband, and `d_filter_n` must be a positive
+integer. Other integer settings must be whole numbers, and numeric settings must be
+finite.
 
 ## Files
 

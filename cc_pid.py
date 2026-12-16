@@ -8,7 +8,7 @@ import uuid
 import requests
 
 from models import (
-    SessionConfig, CoolerControlSessionClient, ConfigurationWatcher,
+    SessionConfig, CoolerControlSessionClient,
     PIDConfig, PIDController, PIDSupervisoryController, TempSource,
 )
 
@@ -71,14 +71,9 @@ def main():
 
     supervisory_controllers = load_config(CONFIG_PATH)
     profile_cache = client.get_profiles()
-    '''watcher = ConfigurationWatcher(CONFIG_PATH)'''
 
     while True:
         for sc in supervisory_controllers:
-
-            '''if sc.watcher is not None:
-                sc.watcher.check_and_reload(sc.controller)'''
-
             try:
                 temp = client.get_temp(sc.temp_source.device_uid, sc.temp_source.temp_name)
 

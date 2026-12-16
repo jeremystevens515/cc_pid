@@ -14,9 +14,12 @@
         "min_duty": 30,
         "target_duty": 50,
         "max_duty": 100,
+        "critical_temp": 87,
+        "safety_margin": 5,
         "kp": 2,
         "ki": 0.05,
-        "kd": 3
+        "kd": 3,
+        "d_filter_n": 3
       },
       "profile_uid": "<Fixed profile uid>"
     }

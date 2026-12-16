@@ -65,7 +65,36 @@ runPluginScript(async () => {
     console.log(Config);
     const GlobalDevices = await getDevices();
     const GlobalProfiles = await getProfiles();
-    
+
+    const PID_CONFIG_DEFAULTS = {
+        target_temp: 70.0,
+        deadband: 0.0,
+        deadband_offset: 0.0,
+        min_duty: 30,
+        target_duty: 50,
+        max_duty: 100,
+        critical_temp: 87,
+        safety_margin: 5,
+        kp: 2.0,
+        ki: 0.05,
+        kd: 3.0,
+        d_filter_n: 3
+    };
+    const PID_CONFIG_FIELDS = {
+        target_temp: {step: 0.01},
+        deadband: {step: 0.01, min: 0},
+        deadband_offset: {step: 0.01},
+        min_duty: {step: 1, min: 0, max: 100, integer: true},
+        target_duty: {step: 1, min: 0, max: 100, integer: true},
+        max_duty: {step: 1, min: 0, max: 100, integer: true},
+        critical_temp: {step: 1, integer: true},
+        safety_margin: {step: 1, min: 0, integer: true},
+        kp: {step: 0.01, min: 0},
+        ki: {step: 0.01, min: 0},
+        kd: {step: 0.01, min: 0},
+        d_filter_n: {step: 1, min: 1, integer: true}
+    };
+
     // helper functions
     function normalizeNumeric(value) {
         if (typeof value === 'number') {
@@ -76,6 +105,94 @@ runPluginScript(async () => {
         }
         return value;
     };
+
+    function validatePidConfig(config) {
+        const errors = {};
+        const values = {};
+
+        for (const [key, rules] of Object.entries(PID_CONFIG_FIELDS)) {
+            const rawValue = config[key];
+            const value = rawValue === null || rawValue === undefined || typeof rawValue === 'boolean'
+                || (typeof rawValue === 'string' && rawValue.trim() === '')
+                ? NaN
+                : Number(rawValue);
+            values[key] = value;
+
+            if (!Number.isFinite(value)) {
+                errors[key] = `${key} must be a finite number.`;
+            } else if (rules.integer && !Number.isInteger(value)) {
+                errors[key] = `${key} must be an integer.`;
+            } else if (rules.min !== undefined && value < rules.min) {
+                errors[key] = `${key} must be at least ${rules.min}.`;
+            } else if (rules.max !== undefined && value > rules.max) {
+                errors[key] = `${key} must be at most ${rules.max}.`;
+            }
+        }
+
+        if (Object.keys(errors).length === 0) {
+            if (!(values.min_duty <= values.target_duty && values.target_duty <= values.max_duty)) {
+                errors.min_duty = "Duty values must satisfy min_duty <= target_duty <= max_duty.";
+                errors.target_duty = errors.min_duty;
+                errors.max_duty = errors.min_duty;
+            }
+            if (Math.abs(values.deadband_offset) > values.deadband) {
+                errors.deadband = "deadband_offset must be within +/- deadband.";
+                errors.deadband_offset = errors.deadband;
+            }
+            const deadbandHigh = values.target_temp + values.deadband + values.deadband_offset;
+            const deadbandLow = values.target_temp - values.deadband + values.deadband_offset;
+            if (!Number.isFinite(deadbandHigh) || !Number.isFinite(deadbandLow)) {
+                errors.target_temp = "Deadband boundaries must be finite.";
+                errors.deadband = errors.target_temp;
+                errors.deadband_offset = errors.target_temp;
+            }
+        }
+
+        return errors;
+    }
+
+    function readPidConfig(form) {
+        return Object.fromEntries(
+            Object.keys(PID_CONFIG_FIELDS).map((key) => {
+                const rawValue = form.elements.namedItem(key).value;
+                return [key, rawValue.trim() === '' ? NaN : Number(rawValue)];
+            })
+        );
+    }
+
+    function showPidConfigErrors(form, errors) {
+        for (const key of Object.keys(PID_CONFIG_FIELDS)) {
+            const input = form.elements.namedItem(key);
+            const error = form.querySelector(`[data-error-for="${key}"]`);
+            error.textContent = errors[key] ?? '';
+            if (errors[key]) {
+                input.setAttribute('aria-invalid', 'true');
+            } else {
+                input.removeAttribute('aria-invalid');
+            }
+        }
+    }
+
+    function validateForms() {
+        const forms = document.getElementsByTagName('form');
+        let firstInvalidInput = null;
+
+        for (const form of forms) {
+            const errors = validatePidConfig(readPidConfig(form));
+            showPidConfigErrors(form, errors);
+            if (Object.keys(errors).length > 0) {
+                firstInvalidInput ??= form.elements.namedItem(Object.keys(errors)[0]);
+            } else if (!form.reportValidity()) {
+                firstInvalidInput ??= form.querySelector(':invalid');
+            }
+        }
+
+        if (firstInvalidInput) {
+            firstInvalidInput.focus();
+            return false;
+        }
+        return true;
+    }
 
     function filterProfiles(Profiles, type) {
         const filteredProfiles = [];
@@ -144,23 +261,23 @@ runPluginScript(async () => {
     function addControl(config) {
         const fixedProfiles = filterProfiles(GlobalProfiles, 'Fixed');
         const uid = config?.uid ?? crypto.randomUUID();
-        const pidConfig = config?.pid_config ?? {
-            target_temp: 70.0,
-            deadband: 0.0,
-            deadband_offset: 0.0,
-            min_duty: 30.0,
-            target_duty: 50.0,
-            max_duty: 100.0,
-            kp: 2.0,
-            ki: 0.05,
-            kd: 3.0
-        };
+        const pidConfig = Object.fromEntries(
+            Object.keys(PID_CONFIG_FIELDS).map((key) => [
+                key,
+                Object.prototype.hasOwnProperty.call(config?.pid_config ?? {}, key)
+                    ? config.pid_config[key]
+                    : PID_CONFIG_DEFAULTS[key]
+            ])
+        );
 
         const cards = document.getElementById('configFormCards')
 
         const formCard = document.createElement('form');
         formCard.id = uid;
         formCard.className = 'flex flex-col rounded-lg';
+        let lastValidPidConfig = Object.keys(validatePidConfig(pidConfig)).length === 0
+            ? {...pidConfig}
+            : {...PID_CONFIG_DEFAULTS};
 
         // name block
         const nameContainer = document.createElement('fieldset');
@@ -256,6 +373,8 @@ runPluginScript(async () => {
             const configInput = document.createElement('input');
             const decrementBtn = document.createElement('button');
             const incrementBtn = document.createElement('button');
+            const configError = document.createElement('div');
+            const inputRules = PID_CONFIG_FIELDS[key];
 
             configTableInputRow.className = "flex flex-row justify-between";
             configInputLabel.htmlFor = key;
@@ -267,12 +386,34 @@ runPluginScript(async () => {
             configInput.name = key;
             configInput.required = true;
             configInput.value = value;
-            configInput.step = 0.01;
+            configInput.step = inputRules.integer ? 1 : 'any';
+            if (inputRules.min !== undefined) configInput.min = inputRules.min;
+            if (inputRules.max !== undefined) configInput.max = inputRules.max;
             configInput.className = "bg-bg-one rounded-lg p-2 w-16 text-center";
 
-            configInput.addEventListener('input', () => {
-                if (!configInput.checkValidity()) {
-                    configInput.reportValidity();
+            configError.dataset.errorFor = key;
+            configError.className = "text-red-500 text-xs";
+            configError.setAttribute('aria-live', 'polite');
+            const initialError = validatePidConfig(pidConfig)[key];
+            if (initialError) {
+                configError.textContent = initialError;
+                configInput.setAttribute('aria-invalid', 'true');
+            }
+
+            configInput.addEventListener('change', () => {
+                const errors = validatePidConfig(readPidConfig(formCard));
+                if (errors[key]) {
+                    configInput.value = lastValidPidConfig[key];
+                    const remainingErrors = validatePidConfig(readPidConfig(formCard));
+                    showPidConfigErrors(formCard, remainingErrors);
+                    configError.textContent = errors[key];
+                    configInput.setAttribute('aria-invalid', 'true');
+                    return;
+                }
+
+                showPidConfigErrors(formCard, errors);
+                if (Object.keys(errors).length === 0) {
+                    lastValidPidConfig = readPidConfig(formCard);
                 }
             });
 
@@ -280,19 +421,26 @@ runPluginScript(async () => {
             decrementBtn.textContent = "-";
             decrementBtn.className = "p-2";
             decrementBtn.addEventListener('click', () => {
-                configInput.stepDown();
+                const current = Number(configInput.value);
+                const base = Number.isFinite(current) ? current : (inputRules.min ?? 0);
+                configInput.value = base - inputRules.step;
+                configInput.dispatchEvent(new Event('change', {bubbles: true}));
             });
 
             incrementBtn.type = "button";
             incrementBtn.textContent = "+";
             incrementBtn.className = "p-2";
             incrementBtn.addEventListener('click', () => {
-                configInput.stepUp();
+                const current = Number(configInput.value);
+                const base = Number.isFinite(current) ? current : (inputRules.min ?? 0);
+                configInput.value = base + inputRules.step;
+                configInput.dispatchEvent(new Event('change', {bubbles: true}));
             });
 
             configInputContainer.appendChild(decrementBtn);
             configInputContainer.appendChild(configInput);
             configInputContainer.appendChild(incrementBtn);
+            configInputContainer.appendChild(configError);
             configTableInputRow.appendChild(configInputLabel);
             configTableInputRow.appendChild(configInputContainer);
             configTableBody.appendChild(configTableInputRow);
@@ -368,6 +516,10 @@ runPluginScript(async () => {
     };
 
     async function saveConfig() {
+        if (!validateForms()) {
+            return;
+        }
+
         let controlsData = [];
         const forms = document.getElementsByTagName('form');
 
@@ -375,22 +527,12 @@ runPluginScript(async () => {
             const formDataObject = convertFormToObject(new FormData(form))
             formDataObject.temp_source = JSON.parse(form.elements.namedItem('temp_source').value);
 
-            formattedData =
+            const formattedData =
                     {
                         uid: form.id || crypto.randomUUID(),
                         name: formDataObject.name,
                         temp_source: formDataObject.temp_source,
-                        pid_config: {
-                            target_temp: Number(formDataObject.target_temp),
-                            deadband: Number(formDataObject.deadband),
-                            deadband_offset: Number(formDataObject.deadband_offset),
-                            min_duty: Number(formDataObject.min_duty),
-                            target_duty: Number(formDataObject.target_duty),
-                            max_duty: Number(formDataObject.max_duty),
-                            kp: Number(formDataObject.kp),
-                            ki: Number(formDataObject.ki),
-                            kd: Number(formDataObject.kd)
-                        },
+                        pid_config: readPidConfig(form),
                         profile_uid: formDataObject.profile_uid
                     }
 
@@ -413,6 +555,9 @@ runPluginScript(async () => {
     await renderControls(Config, GlobalDevices, GlobalProfiles);
     document.getElementById('addCtrlBtn').addEventListener('click', () => addControl());
     document.getElementById('saveBtn').addEventListener('click', async () => {
+        if (!validateForms()) {
+            return;
+        }
         const confirmed = await getResponse("Save changes?");
         if (confirmed) {
             await saveConfig();
